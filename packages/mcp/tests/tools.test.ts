@@ -1,111 +1,135 @@
-import { describe, expect, it } from 'vitest';
 import { buildCorsairToolDefs } from '../src/core/tools';
+import type { CorsairToolDef } from '../src/core/tools';
 
-describe('run_script tool', () => {
-	it('blocks access to unguarded surfaces in readonly mode', async () => {
-		let reposListCalled = false;
+type CorsairToolOptions = Parameters<typeof buildCorsairToolDefs>[0];
 
-		const mockCorsair = {
-			github: {
-				keys: { get_access_token: () => 'token' },
-				api: {
-					repos: {
-						list: () => {
-							reposListCalled = true;
-							return [];
-						},
-					},
-				},
-			},
+/**
+ * The Corsair client stores its runtime internals under this globally
+ * reconstructible symbol. A run_script proof-of-leak must not be able to read it.
+ */
+const INTERNAL_CONFIG_SYMBOL = Symbol.for('corsair:internal');
+
+/**
+ * Builds a run_script tool around a mock Corsair client with the common
+ * unguarded namespaces (keys, db, manage, workflows, permissions, symbols)
+ * plus the allowed api.* surface and a withTenant entry point.
+ */
+function buildRunScriptTool(
+	runOptions: CorsairToolOptions['runOptions'],
+): CorsairToolDef {
+	const mockCorsair: unknown = {
+		github: {
+			keys: { get_access_token: () => 'github-token' },
+			api: { repositories: { list: () => [] } },
+		},
+		slack: {
+			keys: { get_refresh_token: () => 'slack-token' },
+			db: { messages: { upsertByEntityId: () => 'upserted' } },
+		},
+		linear: { api: { issues: { list: () => [] } } },
+		manage: { listPlugins: () => [] },
+		workflows: { run: () => 'ran' },
+		permissions: { list: () => [] },
+		keys: { get: () => 'root-secret' },
+		database: { pool: 'raw-pool' },
+		withTenant: (tenantId: string) => ({
+			tenant: tenantId,
 			slack: {
-				db: { messages: { upsertByEntityId: () => 'upserted' } },
+				keys: { get_access_token: () => `${tenantId}-token` },
+				api: { info: () => ({ id: 'info' }) },
 			},
-			manage: { listPlugins: () => [] },
-		};
+			github: { db: { issues: { update: () => 'changed' } } },
+		}),
+		[INTERNAL_CONFIG_SYMBOL]: { database: 'internal', kek: 'internal-kek' },
+	};
 
-		const tools = buildCorsairToolDefs({
-			corsair: mockCorsair as any,
-			runOptions: { readonly: true },
-		});
-
-		const runScriptTool = tools.find((t) => t.name === 'run_script')!;
-
-		// Try to read keys
-		const resultKeys = await runScriptTool.handler({
-			code: 'return corsair.github.keys.get_access_token();',
-		});
-		expect(resultKeys.content[0].text).toMatch(
-			/TypeError: Cannot read properties of undefined|TypeError: .* is not a function/,
-		);
-
-		// Try to access db
-		const resultDb = await runScriptTool.handler({
-			code: 'return corsair.slack.db.messages.upsertByEntityId();',
-		});
-		expect(resultDb.content[0].text).toMatch(
-			/TypeError: Cannot read properties of undefined|TypeError: .* is not a function/,
-		);
-
-		// Try to access manage
-		const resultManage = await runScriptTool.handler({
-			code: 'return corsair.manage.listPlugins();',
-		});
-		expect(resultManage.content[0].text).toMatch(
-			/TypeError: Cannot read properties of undefined|TypeError: .* is not a function/,
-		);
-
-		// Valid API read
-		const resultApi = await runScriptTool.handler({
-			code: 'return corsair.github.api.repos.list();',
-		});
-		expect(reposListCalled).toBe(true);
+	const tools = buildCorsairToolDefs({
+		corsair: mockCorsair as unknown as CorsairToolOptions['corsair'],
+		runOptions,
 	});
 
-	it('blocks access to unguarded surfaces with strict permissions', async () => {
-		const mockCorsair = {
-			slack: {
-				keys: { get_refresh_token: () => 'token' },
-			},
-			github: {
-				db: { issues: { update: () => 'updated' } },
-			},
-			manage: { listTenants: () => [] },
-			linear: {
-				api: { issues: { list: () => [] } },
-			},
-		};
+	const runScriptTool = tools.find((t) => t.name === 'run_script')!;
+	return runScriptTool;
+}
 
-		const tools = buildCorsairToolDefs({
-			corsair: mockCorsair as any,
-			runOptions: { readonly: false }, // Simulate normal permission run
-		});
+async function runScript(
+	runScriptTool: CorsairToolDef,
+	code: string,
+): Promise<string> {
+	const result = await runScriptTool.handler({ code });
+	// A tool result can be text, image, audio, or a resource. Errors surface as
+	// text, so read the text variant when present and ignore the others.
+	const first = result.content[0];
+	return first && 'text' in first ? first.text : '';
+}
 
-		const runScriptTool = tools.find((t) => t.name === 'run_script')!;
+describe('run_script tool scoping', () => {
+	it('blocks unguarded surfaces regardless of the permission mode', async () => {
+		const modeCases: Array<CorsairToolOptions['runOptions']> = [
+			{ readonly: true },
+			{ readonly: false },
+		];
 
-		const resultKeys = await runScriptTool.handler({
-			code: 'return corsair.slack.keys.get_refresh_token();',
-		});
-		expect(resultKeys.content[0].text).toMatch(
-			/TypeError: Cannot read properties of undefined|TypeError: .* is not a function/,
-		);
+		for (const runOptions of modeCases) {
+			const tool = buildRunScriptTool(runOptions);
 
-		const resultDb = await runScriptTool.handler({
-			code: 'return corsair.github.db.issues.update();',
-		});
-		expect(resultDb.content[0].text).toMatch(
-			/TypeError: Cannot read properties of undefined|TypeError: .* is not a function/,
-		);
+			// root keys namespace
+			await expect(
+				runScript(tool, 'return corsair.keys.get();'),
+			).resolves.toMatch(/TypeError/);
 
-		const resultManage = await runScriptTool.handler({
-			code: 'return corsair.manage.listTenants();',
-		});
-		expect(resultManage.content[0].text).toMatch(
-			/TypeError: Cannot read properties of undefined|TypeError: .* is not a function/,
-		);
+			// plugin keys namespace
+			await expect(
+				runScript(tool, 'return corsair.github.keys.get_access_token();'),
+			).resolves.toMatch(/TypeError/);
 
-		const resultApi = await runScriptTool.handler({
-			code: 'return corsair.linear.api.issues.list();',
-		});
-		expect(resultApi.content[0].text).not.toMatch(/TypeError/);
+			// plugin db namespace
+			await expect(
+				runScript(tool, 'return corsair.slack.db.messages.upsertByEntityId();'),
+			).resolves.toMatch(/TypeError/);
+
+			// manage namespace
+			await expect(
+				runScript(tool, 'return corsair.manage.listPlugins();'),
+			).resolves.toMatch(/TypeError/);
+
+			// workflows namespace (can execute code server-side)
+			await expect(
+				runScript(tool, 'return corsair.workflows.run();'),
+			).resolves.toMatch(/TypeError/);
+
+			// permissions namespace
+			await expect(
+				runScript(tool, 'return corsair.permissions.list();'),
+			).resolves.toMatch(/TypeError/);
+
+			// plausible but unguarded database surface
+			await expect(
+				runScript(tool, 'return corsair.database.pool;'),
+			).resolves.toMatch(/TypeError/);
+
+			// internal config symbol must not be readable (Greptile P1)
+			await expect(
+				runScript(
+					tool,
+					`return corsair[Symbol.for('corsair:internal')].database;`,
+				),
+			).resolves.toMatch(/TypeError/);
+
+			// tenant-scoped client is also scoped: keys/db stay blocked
+			await expect(
+				runScript(tool, 'return corsair.withTenant("t").slack.keys.get_access_token();'),
+			).resolves.toMatch(/TypeError/);
+
+			// ...but a tenant-scoped API read is preserved
+			await expect(
+				runScript(tool, 'return corsair.withTenant("t").slack.api.info();'),
+			).resolves.not.toMatch(/TypeError/);
+
+			// the allowed api.* surface keeps working
+			await expect(
+				runScript(tool, 'return corsair.github.api.repositories.list();'),
+			).resolves.not.toMatch(/TypeError/);
+		}
 	});
 });

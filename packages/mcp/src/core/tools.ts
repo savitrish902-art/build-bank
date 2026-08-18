@@ -23,69 +23,107 @@ export type CorsairToolDef = {
 };
 
 /**
- * Creates a proxy around the Corsair client that hides unguarded namespaces.
- * Blocks access to global `manage`, `keys`, `permissions` and plugin-level `keys`, `db`.
- * Wraps `withTenant` to ensure the returned tenant client is also proxied.
+ * A read-only view of the Corsair client handed to run_script scripts.
+ * The runtime is dynamic (each enabled plugin adds its own top-level
+ * namespace), so access is by property-key lookup rather than a closed type.
  */
-function createScopedCorsairProxy(corsair: any): any {
+type ScopedCorsair = Record<PropertyKey, unknown>;
+
+/**
+ * Top-level namespaces that must not be visible to a run_script script.
+ * They expose raw credentials (keys), raw database access (db), management
+ * and tenant control (manage), permission transitions (permissions), and
+ * workflow execution (workflows). The `api.*` surface stays reachable because
+ * endpoint binding already enforces readonly mode and permission policy before
+ * an endpoint runs.
+ */
+const BLOCKED_TOP_LEVEL_NAMESPACES = new Set<string>([
+	'manage',
+	'keys',
+	'permissions',
+	'workflows',
+	'database',
+]);
+
+/**
+ * Creates a proxy around the Corsair client that hides unguarded namespaces.
+ *
+ * It blocks:
+ *  - top-level `manage`, `keys`, `permissions`, `workflows` and `database`
+ *  - plugin-level `keys` and `db`
+ *  - every symbol-keyed property, so a script cannot read the internal config
+ *    via the globally reconstructible `Symbol.for('corsair:internal')`, which
+ *    would expose the runtime database, KEK, plugins, permissions and hub config
+ *
+ * `withTenant` is wrapped so the tenant client it returns is also proxied.
+ */
+function createScopedCorsairProxy(corsair: unknown): unknown {
 	if (!corsair || typeof corsair !== 'object') return corsair;
 
-	return new Proxy(corsair, {
-		get(target, prop) {
-			if (prop === 'manage' || prop === 'keys' || prop === 'permissions') {
-				return undefined;
-			}
+	// Runtime reflection helper for accessing a dynamic property on the client.
+	const getRaw = (target: object, prop: PropertyKey): unknown =>
+		(target as ScopedCorsair)[prop];
 
+	const isBlockedTopLevel = (prop: PropertyKey): boolean =>
+		typeof prop === 'symbol' ||
+		BLOCKED_TOP_LEVEL_NAMESPACES.has(String(prop));
+
+	const isBlockedAtPluginLevel = (prop: PropertyKey): boolean =>
+		typeof prop === 'symbol' || prop === 'keys' || prop === 'db';
+
+	// Every top-level object namespace is a plugin. Proxy it so a script can
+	// never reach the unguarded `.keys` or `.db` members on it.
+	const proxyPluginNamespace = (plugin: unknown): unknown =>
+		new Proxy(plugin as object, {
+			get(pluginTarget, pluginProp) {
+				if (isBlockedAtPluginLevel(pluginProp)) return undefined;
+				return getRaw(pluginTarget, pluginProp);
+			},
+			ownKeys(pluginTarget) {
+				return Reflect.ownKeys(pluginTarget).filter(
+					(k) => !isBlockedAtPluginLevel(k),
+				);
+			},
+			getOwnPropertyDescriptor(pluginTarget, pluginProp) {
+				if (isBlockedAtPluginLevel(pluginProp)) return undefined;
+				return Reflect.getOwnPropertyDescriptor(pluginTarget, pluginProp);
+			},
+		});
+
+	return new Proxy(corsair as object, {
+		get(target, prop) {
+			if (isBlockedTopLevel(prop)) return undefined;
+
+			// Wrap withTenant so a tenant client is scoped the same way.
 			if (prop === 'withTenant') {
-				const original = target[prop as keyof typeof target];
+				const original = getRaw(target, prop);
 				if (typeof original === 'function') {
 					return (tenantId: string) =>
-						createScopedCorsairProxy(original.call(target, tenantId));
+						createScopedCorsairProxy(
+							original.call(target as ScopedCorsair, tenantId),
+						);
 				}
 			}
 
-			const val = target[prop as keyof typeof target];
+			const value = getRaw(target, prop);
 
-			// Top-level properties that are objects (like plugins) get a nested proxy
-			// to block .db and .keys
+			// Top-level object namespaces are plugins; scope those too.
 			if (
 				typeof prop === 'string' &&
-				val &&
-				typeof val === 'object' &&
-				!Array.isArray(val)
+				value &&
+				typeof value === 'object' &&
+				!Array.isArray(value)
 			) {
-				return new Proxy(val as object, {
-					get(pluginTarget, pluginProp) {
-						if (pluginProp === 'keys' || pluginProp === 'db') {
-							return undefined;
-						}
-						return pluginTarget[pluginProp as keyof typeof pluginTarget];
-					},
-					ownKeys(pluginTarget) {
-						return Reflect.ownKeys(pluginTarget).filter(
-							(k) => k !== 'keys' && k !== 'db',
-						);
-					},
-					getOwnPropertyDescriptor(pluginTarget, pluginProp) {
-						if (pluginProp === 'keys' || pluginProp === 'db') {
-							return undefined;
-						}
-						return Reflect.getOwnPropertyDescriptor(pluginTarget, pluginProp);
-					},
-				});
+				return proxyPluginNamespace(value);
 			}
 
-			return val;
+			return value;
 		},
 		ownKeys(target) {
-			return Reflect.ownKeys(target).filter(
-				(k) => k !== 'manage' && k !== 'keys' && k !== 'permissions',
-			);
+			return Reflect.ownKeys(target).filter((k) => !isBlockedTopLevel(k));
 		},
 		getOwnPropertyDescriptor(target, prop) {
-			if (prop === 'manage' || prop === 'keys' || prop === 'permissions') {
-				return undefined;
-			}
+			if (isBlockedTopLevel(prop)) return undefined;
 			return Reflect.getOwnPropertyDescriptor(target, prop);
 		},
 	});

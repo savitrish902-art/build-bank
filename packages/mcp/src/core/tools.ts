@@ -67,8 +67,7 @@ function makeScopedProxy(target: object, depth: ProxyDepth): object {
 	const childDepth = nextProxyDepth(depth);
 
 	const isBlocked = (prop: PropertyKey): boolean =>
-		typeof prop === 'symbol' ||
-		(typeof prop === 'string' && blocked.has(prop));
+		typeof prop === 'symbol' || (typeof prop === 'string' && blocked.has(prop));
 
 	return new Proxy(target, {
 		get(t, prop) {

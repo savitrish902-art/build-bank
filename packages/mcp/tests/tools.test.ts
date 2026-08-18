@@ -1,5 +1,5 @@
-import { buildCorsairToolDefs } from '../src/core/tools';
 import type { CorsairToolDef } from '../src/core/tools';
+import { buildCorsairToolDefs } from '../src/core/tools';
 
 type CorsairToolOptions = Parameters<typeof buildCorsairToolDefs>[0];
 
@@ -10,14 +10,27 @@ type CorsairToolOptions = Parameters<typeof buildCorsairToolDefs>[0];
 const INTERNAL_CONFIG_SYMBOL = Symbol.for('corsair:internal');
 
 /**
+ * Minimal shape of the mock client calls, used to assert that run_script
+ * writes never land on the live object. Only the fields the tests probe are
+ * declared; everything else flows through type casts that stay at compile time.
+ */
+type MockClient = {
+	github: Record<string, unknown>;
+	slack: { api: Record<string, unknown>; keys: unknown; db: unknown };
+};
+
+/**
  * Builds a run_script tool around a mock Corsair client with the common
  * unguarded namespaces (keys, db, manage, workflows, permissions, symbols)
- * plus the allowed api.* surface and a withTenant entry point.
+ * plus the allowed api.* surface and a withTenant entry point. The mock is
+ * returned alongside the tool so tests can assert the live client is never
+ * mutated.
  */
-function buildRunScriptTool(
-	runOptions: CorsairToolOptions['runOptions'],
-): CorsairToolDef {
-	const mockCorsair: unknown = {
+function buildRunScriptTool(runOptions: CorsairToolOptions['runOptions']): {
+	tool: CorsairToolDef;
+	mock: unknown;
+} {
+	const mock: unknown = {
 		github: {
 			keys: { get_access_token: () => 'github-token' },
 			api: { repositories: { list: () => [] } },
@@ -25,6 +38,7 @@ function buildRunScriptTool(
 		slack: {
 			keys: { get_refresh_token: () => 'slack-token' },
 			db: { messages: { upsertByEntityId: () => 'upserted' } },
+			api: { info: () => ({ id: 'info' }) },
 		},
 		linear: { api: { issues: { list: () => [] } } },
 		manage: { listPlugins: () => [] },
@@ -44,12 +58,12 @@ function buildRunScriptTool(
 	};
 
 	const tools = buildCorsairToolDefs({
-		corsair: mockCorsair as unknown as CorsairToolOptions['corsair'],
+		corsair: mock as unknown as CorsairToolOptions['corsair'],
 		runOptions,
 	});
 
-	const runScriptTool = tools.find((t) => t.name === 'run_script')!;
-	return runScriptTool;
+	const tool = tools.find((t) => t.name === 'run_script')!;
+	return { tool, mock };
 }
 
 async function runScript(
@@ -71,7 +85,7 @@ describe('run_script tool scoping', () => {
 		];
 
 		for (const runOptions of modeCases) {
-			const tool = buildRunScriptTool(runOptions);
+			const { tool, mock } = buildRunScriptTool(runOptions);
 
 			// root keys namespace
 			await expect(
@@ -118,7 +132,10 @@ describe('run_script tool scoping', () => {
 
 			// tenant-scoped client is also scoped: keys/db stay blocked
 			await expect(
-				runScript(tool, 'return corsair.withTenant("t").slack.keys.get_access_token();'),
+				runScript(
+					tool,
+					'return corsair.withTenant("t").slack.keys.get_access_token();',
+				),
 			).resolves.toMatch(/TypeError/);
 
 			// ...but a tenant-scoped API read is preserved
@@ -135,17 +152,19 @@ describe('run_script tool scoping', () => {
 			await expect(
 				runScript(
 					tool,
-					'corsair.github = { hacked: 1 }; return JSON.stringify(corsair.github);',
+					'corsair.github = { hacked: 1 }; return Object.keys(corsair.github).join(",");',
 				),
-			).resolves.not.toContain('hacked');
+			).resolves.toBe('"api"');
+			expect((mock as MockClient).github.hacked).toBeUndefined();
 
 			// ...including writes to nested namespaces
 			await expect(
 				runScript(
 					tool,
-					'corsair.slack.api = { hacked: 1 }; return JSON.stringify(corsair.slack.api);',
+					'corsair.slack.api = { hacked: 1 }; return Object.keys(corsair.slack.api).join(",");',
 				),
-			).resolves.not.toContain('hacked');
+			).resolves.toBe('"info"');
+			expect((mock as MockClient).slack.api.hacked).toBeUndefined();
 		}
 	});
 });

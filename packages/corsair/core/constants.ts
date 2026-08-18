@@ -43,26 +43,21 @@ export const BaseProviders = [
 	'asana',
 	'asindataapi',
 	'ayrshare',
-	'bitbucket',
+	'baselinker',
 	'betterstack',
 	'bigmailer',
+	'bitbucket',
 	'bitwarden',
 	'bluesky',
 	'boloforms',
+	'botpress',
 	'box',
-	'cal',
-	'calendly',
-	'canva',
-	'cal',
-	'calendly',
-	'canva',
 	'bugsnag',
-	'canvas',
 	'cal',
 	'calendly',
 	'canva',
-	'circleci',
 	'canvas',
+	'circleci',
 	'cloudflare',
 	'cloudinary',
 	'confluence',
@@ -130,6 +125,7 @@ export const BaseProviders = [
 	'retailed',
 	'salesforce',
 	'sentry',
+	'serpapi',
 	'sharepoint',
 	'slack',
 	'spotify',
@@ -150,6 +146,7 @@ export const BaseProviders = [
 	'typeform',
 	'vapi',
 	'vercel',
+	'webflow',
 	'whatsapp',
 	'wiza',
 	'workday',
@@ -192,26 +189,21 @@ export const ProviderDisplayNames = {
 	asana: 'Asana',
 	asindataapi: 'ASIN Data API',
 	ayrshare: 'Ayrshare',
-	bitbucket: 'Bitbucket',
+	baselinker: 'BaseLinker',
 	betterstack: 'Better Stack',
 	bigmailer: 'BigMailer',
+	bitbucket: 'Bitbucket',
 	bitwarden: 'Bitwarden',
 	bluesky: 'Bluesky',
 	boloforms: 'Boloforms',
+	botpress: 'Botpress',
 	box: 'Box',
-	cal: 'Cal',
-	calendly: 'Calendly',
-	canva: 'Canva',
-	cal: 'Cal',
-	calendly: 'Calendly',
-	canva: 'Canva',
 	bugsnag: 'BugSnag',
-	canvas: 'Canvas LMS',
 	cal: 'Cal',
 	calendly: 'Calendly',
 	canva: 'Canva',
-	circleci: 'CircleCI',
 	canvas: 'Canvas LMS',
+	circleci: 'CircleCI',
 	cloudflare: 'Cloudflare',
 	cloudinary: 'Cloudinary',
 	confluence: 'Confluence',
@@ -279,6 +271,7 @@ export const ProviderDisplayNames = {
 	retailed: 'Retailed',
 	salesforce: 'Salesforce',
 	sentry: 'Sentry',
+	serpapi: 'Serpapi',
 	sharepoint: 'SharePoint',
 	slack: 'Slack',
 	spotify: 'Spotify',
@@ -299,6 +292,7 @@ export const ProviderDisplayNames = {
 	typeform: 'Typeform',
 	vapi: 'Vapi',
 	vercel: 'Vercel',
+	webflow: 'Webflow',
 	whatsapp: 'WhatsApp',
 	wiza: 'Wiza',
 	workday: 'Workday',
@@ -348,19 +342,21 @@ export type AllProviders =
 	| 'asana'
 	| 'asindataapi'
 	| 'ayrshare'
-	| 'bitbucket'
+	| 'baselinker'
 	| 'betterstack'
 	| 'bigmailer'
+	| 'bitbucket'
 	| 'bitwarden'
 	| 'bluesky'
 	| 'boloforms'
+	| 'botpress'
 	| 'box'
 	| 'bugsnag'
 	| 'cal'
 	| 'calendly'
 	| 'canva'
-	| 'circleci'
 	| 'canvas'
+	| 'circleci'
 	| 'cloudflare'
 	| 'cloudinary'
 	| 'confluence'
@@ -428,6 +424,7 @@ export type AllProviders =
 	| 'retailed'
 	| 'salesforce'
 	| 'sentry'
+	| 'serpapi'
 	| 'sharepoint'
 	| 'slack'
 	| 'spotify'
@@ -448,6 +445,7 @@ export type AllProviders =
 	| 'typeform'
 	| 'vapi'
 	| 'vercel'
+	| 'webflow'
 	| 'whatsapp'
 	| 'wiza'
 	| 'workday'

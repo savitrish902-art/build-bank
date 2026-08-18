@@ -130,6 +130,22 @@ describe('run_script tool scoping', () => {
 			await expect(
 				runScript(tool, 'return corsair.github.api.repositories.list();'),
 			).resolves.not.toMatch(/TypeError/);
+
+			// writes must not mutate the live client (read-only scope)
+			await expect(
+				runScript(
+					tool,
+					'corsair.github = { hacked: 1 }; return JSON.stringify(corsair.github);',
+				),
+			).resolves.not.toContain('hacked');
+
+			// ...including writes to nested namespaces
+			await expect(
+				runScript(
+					tool,
+					'corsair.slack.api = { hacked: 1 }; return JSON.stringify(corsair.slack.api);',
+				),
+			).resolves.not.toContain('hacked');
 		}
 	});
 });

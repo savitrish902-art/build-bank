@@ -30,103 +30,105 @@ export type CorsairToolDef = {
 type ScopedCorsair = Record<PropertyKey, unknown>;
 
 /**
- * Top-level namespaces that must not be visible to a run_script script.
- * They expose raw credentials (keys), raw database access (db), management
- * and tenant control (manage), permission transitions (permissions), and
- * workflow execution (workflows). The `api.*` surface stays reachable because
- * endpoint binding already enforces readonly mode and permission policy before
- * an endpoint runs.
+ * Namespaces that must not be visible to a run_script script, grouped by how
+ * deep the object is. `top` namespaces sit on the Corsair client itself and
+ * hold raw credentials (keys), database access (database), management and
+ * tenant control (manage), permission transitions (permissions), and workflow
+ * execution (workflows). The `plugin` level additionally hides `keys` and `db`.
+ * Anything deeper is allowed structurally but is still wrapped read-only; the
+ * permitted `api.*` surface relies on endpoint binding, which enforces readonly
+ * mode and permission policy before an endpoint runs.
  */
-const BLOCKED_TOP_LEVEL_NAMESPACES = new Set<string>([
-	'manage',
-	'keys',
-	'permissions',
-	'workflows',
-	'database',
-]);
+const BLOCKED_NAMES = {
+	top: new Set(['manage', 'keys', 'permissions', 'workflows', 'database']),
+	plugin: new Set(['keys', 'db']),
+	deep: new Set<string>([]),
+} as const;
+
+type ProxyDepth = keyof typeof BLOCKED_NAMES;
+
+function nextProxyDepth(depth: ProxyDepth): ProxyDepth {
+	return depth === 'top' ? 'plugin' : 'deep';
+}
 
 /**
- * Creates a proxy around the Corsair client that hides unguarded namespaces.
+ * Wraps an object in a read-only, access-scoped Proxy.
  *
- * It blocks:
- *  - top-level `manage`, `keys`, `permissions`, `workflows` and `database`
- *  - plugin-level `keys` and `db`
- *  - every symbol-keyed property, so a script cannot read the internal config
- *    via the globally reconstructible `Symbol.for('corsair:internal')`, which
- *    would expose the runtime database, KEK, plugins, permissions and hub config
- *
- * `withTenant` is wrapped so the tenant client it returns is also proxied.
+ *  - blocked names return `undefined`
+ *  - writes, deletes, and `defineProperty` are silently ignored, so a script
+ *    can never mutate the live Corsair client
+ *  - object values are wrapped recursively so nested members (for example
+ *    `corsair.github.api`) are read-only too
+ *  - functions are returned as-is so the permitted `api.*` methods stay
+ *    callable
  */
-function createScopedCorsairProxy(corsair: unknown): unknown {
-	if (!corsair || typeof corsair !== 'object') return corsair;
+function makeScopedProxy(target: object, depth: ProxyDepth): object {
+	const blocked = BLOCKED_NAMES[depth];
+	const childDepth = nextProxyDepth(depth);
 
-	// Runtime reflection helper for accessing a dynamic property on the client.
-	const getRaw = (target: object, prop: PropertyKey): unknown =>
-		(target as ScopedCorsair)[prop];
-
-	const isBlockedTopLevel = (prop: PropertyKey): boolean =>
+	const isBlocked = (prop: PropertyKey): boolean =>
 		typeof prop === 'symbol' ||
-		BLOCKED_TOP_LEVEL_NAMESPACES.has(String(prop));
+		(typeof prop === 'string' && blocked.has(prop));
 
-	const isBlockedAtPluginLevel = (prop: PropertyKey): boolean =>
-		typeof prop === 'symbol' || prop === 'keys' || prop === 'db';
-
-	// Every top-level object namespace is a plugin. Proxy it so a script can
-	// never reach the unguarded `.keys` or `.db` members on it.
-	const proxyPluginNamespace = (plugin: unknown): unknown =>
-		new Proxy(plugin as object, {
-			get(pluginTarget, pluginProp) {
-				if (isBlockedAtPluginLevel(pluginProp)) return undefined;
-				return getRaw(pluginTarget, pluginProp);
-			},
-			ownKeys(pluginTarget) {
-				return Reflect.ownKeys(pluginTarget).filter(
-					(k) => !isBlockedAtPluginLevel(k),
-				);
-			},
-			getOwnPropertyDescriptor(pluginTarget, pluginProp) {
-				if (isBlockedAtPluginLevel(pluginProp)) return undefined;
-				return Reflect.getOwnPropertyDescriptor(pluginTarget, pluginProp);
-			},
-		});
-
-	return new Proxy(corsair as object, {
-		get(target, prop) {
-			if (isBlockedTopLevel(prop)) return undefined;
+	return new Proxy(target, {
+		get(t, prop) {
+			if (isBlocked(prop)) return undefined;
 
 			// Wrap withTenant so a tenant client is scoped the same way.
 			if (prop === 'withTenant') {
-				const original = getRaw(target, prop);
+				const original = (t as ScopedCorsair)[prop];
 				if (typeof original === 'function') {
 					return (tenantId: string) =>
 						createScopedCorsairProxy(
-							original.call(target as ScopedCorsair, tenantId),
+							original.call(t as ScopedCorsair, tenantId),
 						);
 				}
 			}
 
-			const value = getRaw(target, prop);
+			const value = (t as ScopedCorsair)[prop];
 
-			// Top-level object namespaces are plugins; scope those too.
+			// Recurse into object namespaces; keep functions callable.
 			if (
-				typeof prop === 'string' &&
-				value &&
 				typeof value === 'object' &&
+				value !== null &&
+				typeof value !== 'function' &&
 				!Array.isArray(value)
 			) {
-				return proxyPluginNamespace(value);
+				return makeScopedProxy(value as object, childDepth);
 			}
 
 			return value;
 		},
-		ownKeys(target) {
-			return Reflect.ownKeys(target).filter((k) => !isBlockedTopLevel(k));
+		// Read-only: silently reject any mutation so the live client stays
+		// intact even when a script assigns to the scoped object it sees.
+		set() {
+			return true;
 		},
-		getOwnPropertyDescriptor(target, prop) {
-			if (isBlockedTopLevel(prop)) return undefined;
-			return Reflect.getOwnPropertyDescriptor(target, prop);
+		deleteProperty() {
+			return true;
+		},
+		defineProperty() {
+			return true;
+		},
+		ownKeys(t) {
+			return Reflect.ownKeys(t).filter((k) => !isBlocked(k));
+		},
+		getOwnPropertyDescriptor(t, prop) {
+			if (isBlocked(prop)) return undefined;
+			return Reflect.getOwnPropertyDescriptor(t, prop);
 		},
 	});
+}
+
+/**
+ * Creates a read-only, access-scoped proxy around the Corsair client. It hides
+ * unguarded namespaces and every symbol-keyed property (so the internal config
+ * behind `Symbol.for('corsair:internal')` is unreachable), and wraps
+ * `withTenant` so the tenant client it returns is scoped the same way.
+ */
+function createScopedCorsairProxy(corsair: unknown): unknown {
+	if (!corsair || typeof corsair !== 'object') return corsair;
+	return makeScopedProxy(corsair as object, 'top');
 }
 
 export function buildCorsairToolDefs(

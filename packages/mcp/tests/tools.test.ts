@@ -130,6 +130,22 @@ describe('run_script tool scoping', () => {
 				),
 			).resolves.toMatch(/TypeError/);
 
+			// reflective descriptor access must return the scoped namespace too
+			// (Greptile P1): `descriptor.value` must not be the raw keys/db client
+			await expect(
+				runScript(
+					tool,
+					`const d = Object.getOwnPropertyDescriptor(corsair, 'github'); return d && d.value && d.value.keys ? 'EXPOSED' : 'SAFE';`,
+				),
+			).resolves.toBe('"SAFE"');
+
+			await expect(
+				runScript(
+					tool,
+					`const d = Object.getOwnPropertyDescriptor(corsair, 'slack'); return d && d.value && d.value.db ? 'EXPOSED' : 'SAFE';`,
+				),
+			).resolves.toBe('"SAFE"');
+
 			// tenant-scoped client is also scoped: keys/db stay blocked
 			await expect(
 				runScript(

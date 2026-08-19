@@ -69,34 +69,38 @@ function makeScopedProxy(target: object, depth: ProxyDepth): object {
 	const isBlocked = (prop: PropertyKey): boolean =>
 		typeof prop === 'symbol' || (typeof prop === 'string' && blocked.has(prop));
 
+	// Read a property with scoping applied, shared by the get and
+	// getOwnPropertyDescriptor traps so both return the same proxied value.
+	const readScoped = (t: object, prop: PropertyKey): unknown => {
+		if (isBlocked(prop)) return undefined;
+
+		// Wrap withTenant so a tenant client is scoped the same way.
+		if (prop === 'withTenant') {
+			const original = (t as ScopedCorsair)[prop];
+			if (typeof original === 'function') {
+				return (tenantId: string) =>
+					createScopedCorsairProxy(original.call(t as ScopedCorsair, tenantId));
+			}
+		}
+
+		const value = (t as ScopedCorsair)[prop];
+
+		// Recurse into object namespaces; keep functions callable.
+		if (
+			typeof value === 'object' &&
+			value !== null &&
+			typeof value !== 'function' &&
+			!Array.isArray(value)
+		) {
+			return makeScopedProxy(value as object, childDepth);
+		}
+
+		return value;
+	};
+
 	return new Proxy(target, {
 		get(t, prop) {
-			if (isBlocked(prop)) return undefined;
-
-			// Wrap withTenant so a tenant client is scoped the same way.
-			if (prop === 'withTenant') {
-				const original = (t as ScopedCorsair)[prop];
-				if (typeof original === 'function') {
-					return (tenantId: string) =>
-						createScopedCorsairProxy(
-							original.call(t as ScopedCorsair, tenantId),
-						);
-				}
-			}
-
-			const value = (t as ScopedCorsair)[prop];
-
-			// Recurse into object namespaces; keep functions callable.
-			if (
-				typeof value === 'object' &&
-				value !== null &&
-				typeof value !== 'function' &&
-				!Array.isArray(value)
-			) {
-				return makeScopedProxy(value as object, childDepth);
-			}
-
-			return value;
+			return readScoped(t, prop);
 		},
 		// Read-only: silently reject any mutation so the live client stays
 		// intact even when a script assigns to the scoped object it sees.
@@ -114,7 +118,15 @@ function makeScopedProxy(target: object, depth: ProxyDepth): object {
 		},
 		getOwnPropertyDescriptor(t, prop) {
 			if (isBlocked(prop)) return undefined;
-			return Reflect.getOwnPropertyDescriptor(t, prop);
+			const descriptor = Reflect.getOwnPropertyDescriptor(t, prop);
+			if (!descriptor) return undefined;
+			// Return the scoped value so `descriptor.value` is not the raw,
+			// unproxied namespace; otherwise a script could read the original
+			// object and reach unguarded keys/db managers directly.
+			if ('value' in descriptor) {
+				return { ...descriptor, value: readScoped(t, prop) };
+			}
+			return descriptor;
 		},
 	});
 }

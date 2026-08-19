@@ -93,6 +93,7 @@ export const BaseProviders = [
 	'googlemaps',
 	'googlemeet',
 	'googlesheets',
+	'googleanalytics4',
 	'grafana',
 	'habitica',
 	'hackernews',
@@ -245,6 +246,7 @@ export const ProviderDisplayNames = {
 	googlemaps: 'Google Maps',
 	googlemeet: 'Google Meet',
 	googlesheets: 'Google Sheets',
+	googleanalytics4: 'Google Analytics 4',
 	grafana: 'Grafana',
 	habitica: 'Habitica',
 	hackernews: 'Hacker News',
@@ -404,6 +406,7 @@ export type AllProviders =
 	| 'googlemaps'
 	| 'googlemeet'
 	| 'googlesheets'
+	| 'googleanalytics4'
 	| 'grafana'
 	| 'habitica'
 	| 'hackernews'

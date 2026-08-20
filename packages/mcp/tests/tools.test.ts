@@ -3,37 +3,31 @@ import { buildCorsairToolDefs } from '../src/core/tools';
 
 type CorsairToolOptions = Parameters<typeof buildCorsairToolDefs>[0];
 
-/**
- * The Corsair client stores its runtime internals under this globally
- * reconstructible symbol. A run_script proof-of-leak must not be able to read it.
- */
 const INTERNAL_CONFIG_SYMBOL = Symbol.for('corsair:internal');
 
-/**
- * Minimal shape of the mock client calls, used to assert that run_script
- * writes never land on the live object. Only the fields the tests probe are
- * declared; everything else flows through type casts that stay at compile time.
- */
 type MockClient = {
-	github: Record<string, unknown>;
+	github: {
+		hacked?: unknown;
+		api: {
+			repositories: {
+				list: ((...args: unknown[]) => unknown) & { hacked?: unknown };
+			};
+		};
+		keys: unknown;
+	};
 	slack: { api: Record<string, unknown>; keys: unknown; db: unknown };
+	chats: { create: () => string };
 };
 
-/**
- * Builds a run_script tool around a mock Corsair client with the common
- * unguarded namespaces (keys, db, manage, workflows, permissions, symbols)
- * plus the allowed api.* surface and a withTenant entry point. The mock is
- * returned alongside the tool so tests can assert the live client is never
- * mutated.
- */
 function buildRunScriptTool(runOptions: CorsairToolOptions['runOptions']): {
 	tool: CorsairToolDef;
-	mock: unknown;
+	mock: MockClient;
 } {
-	const mock: unknown = {
+	const list = Object.assign(() => [], {});
+	const mock = {
 		github: {
 			keys: { get_access_token: () => 'github-token' },
-			api: { repositories: { list: () => [] } },
+			api: { repositories: { list } },
 		},
 		slack: {
 			keys: { get_refresh_token: () => 'slack-token' },
@@ -46,6 +40,8 @@ function buildRunScriptTool(runOptions: CorsairToolOptions['runOptions']): {
 		permissions: { list: () => [] },
 		keys: { get: () => 'root-secret' },
 		database: { pool: 'raw-pool' },
+		db: { query: () => 'top-db' },
+		chats: { create: () => 'chat-created' },
 		withTenant: (tenantId: string) => ({
 			tenant: tenantId,
 			slack: {
@@ -69,118 +65,198 @@ function buildRunScriptTool(runOptions: CorsairToolOptions['runOptions']): {
 async function runScript(
 	runScriptTool: CorsairToolDef,
 	code: string,
-): Promise<string> {
+): Promise<{ text: string; isError: boolean }> {
 	const result = await runScriptTool.handler({ code });
-	// A tool result can be text, image, audio, or a resource. Errors surface as
-	// text, so read the text variant when present and ignore the others.
 	const first = result.content[0];
-	return first && 'text' in first ? first.text : '';
+	return {
+		text: first && 'text' in first ? first.text : '',
+		isError: result.isError === true,
+	};
 }
 
-describe('run_script tool scoping', () => {
-	it('blocks unguarded surfaces regardless of the permission mode', async () => {
-		const modeCases: Array<CorsairToolOptions['runOptions']> = [
-			{ readonly: true },
-			{ readonly: false },
-		];
+const readonlyCases: Array<CorsairToolOptions['runOptions']> = [
+	{ readonly: true },
+	{ readonly: false },
+];
 
-		for (const runOptions of modeCases) {
+describe('run_script tool scoping', () => {
+	it.each(readonlyCases)(
+		'hides unguarded surfaces when readonly is $readonly',
+		async (runOptions) => {
+			const { tool } = buildRunScriptTool(runOptions);
+
+			const blocked = [
+				'return corsair.keys.get();',
+				'return corsair.github.keys.get_access_token();',
+				'return corsair.slack.db.messages.upsertByEntityId();',
+				'return corsair.manage.listPlugins();',
+				'return corsair.workflows.run();',
+				'return corsair.permissions.list();',
+				'return corsair.database.pool;',
+				'return corsair.db.query();',
+				'return corsair.chats.create();',
+				`return corsair[Symbol.for('corsair:internal')].database;`,
+				'return corsair.withTenant("t").slack.keys.get_access_token();',
+			];
+
+			for (const code of blocked) {
+				const result = await runScript(tool, code);
+				expect(result.isError).toBe(true);
+				expect(result.text).toMatch(/Cannot read propert(y|ies) of undefined/);
+			}
+
+			const hiddenKeys = await runScript(tool, 'return corsair.keys;');
+			expect(hiddenKeys.isError).toBe(false);
+			expect(hiddenKeys.text).toBe('null');
+		},
+	);
+
+	it.each(readonlyCases)(
+		'keeps allowed api reads working when readonly is $readonly',
+		async (runOptions) => {
+			const { tool } = buildRunScriptTool(runOptions);
+
+			const tenantInfo = await runScript(
+				tool,
+				'return corsair.withTenant("t").slack.api.info();',
+			);
+			expect(tenantInfo.isError).toBe(false);
+			expect(tenantInfo.text).toBe('{\n  "id": "info"\n}');
+
+			const repos = await runScript(
+				tool,
+				'return corsair.github.api.repositories.list();',
+			);
+			expect(repos.isError).toBe(false);
+			expect(repos.text).toBe('[]');
+		},
+	);
+
+	it.each(readonlyCases)(
+		'does not leak blocked surfaces through reflection when readonly is $readonly',
+		async (runOptions) => {
+			const { tool } = buildRunScriptTool(runOptions);
+
+			const githubDesc = await runScript(
+				tool,
+				`const d = Object.getOwnPropertyDescriptor(corsair, 'github'); return d && d.value && d.value.keys ? 'EXPOSED' : 'SAFE';`,
+			);
+			expect(githubDesc.isError).toBe(false);
+			expect(githubDesc.text).toBe('"SAFE"');
+
+			const slackDesc = await runScript(
+				tool,
+				`const d = Object.getOwnPropertyDescriptor(corsair, 'slack'); return d && d.value && d.value.db ? 'EXPOSED' : 'SAFE';`,
+			);
+			expect(slackDesc.isError).toBe(false);
+			expect(slackDesc.text).toBe('"SAFE"');
+
+			const blockedDesc = await runScript(
+				tool,
+				`return [
+					Object.getOwnPropertyDescriptor(corsair, 'keys'),
+					Object.getOwnPropertyDescriptor(corsair, 'manage'),
+					Object.getOwnPropertyDescriptor(corsair.github, 'keys'),
+					Object.getOwnPropertyDescriptor(corsair.slack, 'db'),
+					Object.getOwnPropertyDescriptor(corsair, Symbol.for('corsair:internal'))
+				];`,
+			);
+			expect(blockedDesc.isError).toBe(false);
+			expect(blockedDesc.text).toBe(
+				'[\n  null,\n  null,\n  null,\n  null,\n  null\n]',
+			);
+
+			const ownKeys = await runScript(
+				tool,
+				'return [...Object.keys(corsair), ...Object.getOwnPropertySymbols(corsair).map(String)];',
+			);
+			expect(ownKeys.isError).toBe(false);
+			expect(ownKeys.text).not.toMatch(
+				/keys|manage|workflows|permissions|database|chats|corsair:internal/,
+			);
+
+			const inOperator = await runScript(
+				tool,
+				`return ['keys' in corsair, 'manage' in corsair, 'chats' in corsair];`,
+			);
+			expect(inOperator.isError).toBe(false);
+			expect(inOperator.text).toBe('[\n  false,\n  false,\n  false\n]');
+		},
+	);
+
+	it.each(readonlyCases)(
+		'does not dump internals via util.inspect when readonly is $readonly',
+		async (runOptions) => {
+			const { tool } = buildRunScriptTool(runOptions);
+			const result = await runScript(
+				tool,
+				`const { inspect } = process.getBuiltinModule('node:util'); return inspect(corsair, { depth: 8, showHidden: true, showProxy: true });`,
+			);
+			expect(result.isError).toBe(false);
+			expect(result.text).not.toMatch(/internal-kek/);
+			expect(result.text).not.toMatch(/root-secret/);
+			expect(result.text).not.toMatch(/github-token/);
+			expect(result.text).not.toMatch(/Symbol\(corsair:internal\)/);
+		},
+	);
+
+	it.each(readonlyCases)(
+		'does not mutate the live client when readonly is $readonly',
+		async (runOptions) => {
 			const { tool, mock } = buildRunScriptTool(runOptions);
 
-			// root keys namespace
-			await expect(
-				runScript(tool, 'return corsair.keys.get();'),
-			).resolves.toMatch(/TypeError/);
+			const assign = await runScript(
+				tool,
+				'corsair.github = { hacked: 1 }; return "assigned";',
+			);
+			expect(assign.isError).toBe(true);
+			expect(mock.github.hacked).toBeUndefined();
 
-			// plugin keys namespace
-			await expect(
-				runScript(tool, 'return corsair.github.keys.get_access_token();'),
-			).resolves.toMatch(/TypeError/);
+			const nested = await runScript(
+				tool,
+				'corsair.slack.api = { hacked: 1 }; return "assigned";',
+			);
+			expect(nested.isError).toBe(true);
+			expect(mock.slack.api.hacked).toBeUndefined();
 
-			// plugin db namespace
-			await expect(
-				runScript(tool, 'return corsair.slack.db.messages.upsertByEntityId();'),
-			).resolves.toMatch(/TypeError/);
+			const deleted = await runScript(
+				tool,
+				'delete corsair.github; return "deleted";',
+			);
+			expect(deleted.isError).toBe(true);
+			expect(mock.github.api.repositories.list).toEqual(expect.any(Function));
 
-			// manage namespace
-			await expect(
-				runScript(tool, 'return corsair.manage.listPlugins();'),
-			).resolves.toMatch(/TypeError/);
+			const defined = await runScript(
+				tool,
+				'Object.defineProperty(corsair, "stolen", { value: 1 }); return "defined";',
+			);
+			expect(defined.isError).toBe(true);
+			expect(Object.prototype.hasOwnProperty.call(mock, 'stolen')).toBe(false);
 
-			// workflows namespace (can execute code server-side)
-			await expect(
-				runScript(tool, 'return corsair.workflows.run();'),
-			).resolves.toMatch(/TypeError/);
+			const proto = await runScript(
+				tool,
+				'Object.setPrototypeOf(corsair, { leaked: true }); return "proto";',
+			);
+			expect(proto.isError).toBe(true);
+			expect(
+				(Object.getPrototypeOf(mock) as { leaked?: boolean }).leaked,
+			).toBeUndefined();
 
-			// permissions namespace
-			await expect(
-				runScript(tool, 'return corsair.permissions.list();'),
-			).resolves.toMatch(/TypeError/);
+			expect(Object.isExtensible(mock)).toBe(true);
+			const extensions = await runScript(
+				tool,
+				'Object.preventExtensions(corsair); return Object.isExtensible(corsair);',
+			);
+			expect(extensions.isError).toBe(false);
+			expect(extensions.text).toBe('false');
+			expect(Object.isExtensible(mock)).toBe(true);
 
-			// plausible but unguarded database surface
-			await expect(
-				runScript(tool, 'return corsair.database.pool;'),
-			).resolves.toMatch(/TypeError/);
-
-			// internal config symbol must not be readable (Greptile P1)
-			await expect(
-				runScript(
-					tool,
-					`return corsair[Symbol.for('corsair:internal')].database;`,
-				),
-			).resolves.toMatch(/TypeError/);
-
-			// reflective descriptor access must return the scoped namespace too
-			// (Greptile P1): `descriptor.value` must not be the raw keys/db client
-			await expect(
-				runScript(
-					tool,
-					`const d = Object.getOwnPropertyDescriptor(corsair, 'github'); return d && d.value && d.value.keys ? 'EXPOSED' : 'SAFE';`,
-				),
-			).resolves.toBe('"SAFE"');
-
-			await expect(
-				runScript(
-					tool,
-					`const d = Object.getOwnPropertyDescriptor(corsair, 'slack'); return d && d.value && d.value.db ? 'EXPOSED' : 'SAFE';`,
-				),
-			).resolves.toBe('"SAFE"');
-
-			// tenant-scoped client is also scoped: keys/db stay blocked
-			await expect(
-				runScript(
-					tool,
-					'return corsair.withTenant("t").slack.keys.get_access_token();',
-				),
-			).resolves.toMatch(/TypeError/);
-
-			// ...but a tenant-scoped API read is preserved
-			await expect(
-				runScript(tool, 'return corsair.withTenant("t").slack.api.info();'),
-			).resolves.not.toMatch(/TypeError/);
-
-			// the allowed api.* surface keeps working
-			await expect(
-				runScript(tool, 'return corsair.github.api.repositories.list();'),
-			).resolves.not.toMatch(/TypeError/);
-
-			// writes must not mutate the live client (read-only scope)
-			await expect(
-				runScript(
-					tool,
-					'corsair.github = { hacked: 1 }; return Object.keys(corsair.github).join(",");',
-				),
-			).resolves.toBe('"api"');
-			expect((mock as MockClient).github.hacked).toBeUndefined();
-
-			// ...including writes to nested namespaces
-			await expect(
-				runScript(
-					tool,
-					'corsair.slack.api = { hacked: 1 }; return Object.keys(corsair.slack.api).join(",");',
-				),
-			).resolves.toBe('"info"');
-			expect((mock as MockClient).slack.api.hacked).toBeUndefined();
-		}
-	});
+			const fnStamp = await runScript(
+				tool,
+				'corsair.github.api.repositories.list.hacked = 1; return "stamped";',
+			);
+			expect(fnStamp.isError).toBe(false);
+			expect(mock.github.api.repositories.list.hacked).toBeUndefined();
+		},
+	);
 });

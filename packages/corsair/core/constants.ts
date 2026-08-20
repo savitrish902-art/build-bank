@@ -65,6 +65,7 @@ export const BaseProviders = [
 	'cloudflare',
 	'cloudinary',
 	'collegefootballdata',
+	'composio',
 	'confluence',
 	'cursor',
 	'databricks',
@@ -217,6 +218,7 @@ export const ProviderDisplayNames = {
 	cloudflare: 'Cloudflare',
 	cloudinary: 'Cloudinary',
 	collegefootballdata: 'College Football Data',
+	composio: 'Composio',
 	confluence: 'Confluence',
 	cursor: 'Cursor',
 	databricks: 'Databricks',
@@ -376,6 +378,7 @@ export type AllProviders =
 	| 'cloudflare'
 	| 'cloudinary'
 	| 'collegefootballdata'
+	| 'composio'
 	| 'confluence'
 	| 'cursor'
 	| 'databricks'

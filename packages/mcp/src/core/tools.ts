@@ -22,124 +22,102 @@ export type CorsairToolDef = {
 	handler: (args: Record<string, unknown>) => Promise<CallToolResult>;
 };
 
-/**
- * A read-only view of the Corsair client handed to run_script scripts.
- * The runtime is dynamic (each enabled plugin adds its own top-level
- * namespace), so access is by property-key lookup rather than a closed type.
- */
-type ScopedCorsair = Record<PropertyKey, unknown>;
+type ScopeDepth = 'top' | 'plugin' | 'deep';
 
-/**
- * Namespaces that must not be visible to a run_script script, grouped by how
- * deep the object is. `top` namespaces sit on the Corsair client itself and
- * hold raw credentials (keys), database access (database), management and
- * tenant control (manage), permission transitions (permissions), and workflow
- * execution (workflows). The `plugin` level additionally hides `keys` and `db`.
- * Anything deeper is allowed structurally but is still wrapped read-only; the
- * permitted `api.*` surface relies on endpoint binding, which enforces readonly
- * mode and permission policy before an endpoint runs.
- */
-const BLOCKED_NAMES = {
-	top: new Set(['manage', 'keys', 'permissions', 'workflows', 'database']),
-	plugin: new Set(['keys', 'db']),
-	deep: new Set<string>([]),
-} as const;
+const BLOCKED_AT_TOP = new Set([
+	'manage',
+	'keys',
+	'permissions',
+	'workflows',
+	'database',
+	'db',
+	'chats',
+]);
 
-type ProxyDepth = keyof typeof BLOCKED_NAMES;
+const BLOCKED_AT_PLUGIN = new Set(['keys', 'db']);
 
-function nextProxyDepth(depth: ProxyDepth): ProxyDepth {
+function blockedNames(depth: ScopeDepth): ReadonlySet<string> {
+	if (depth === 'top') return BLOCKED_AT_TOP;
+	if (depth === 'plugin') return BLOCKED_AT_PLUGIN;
+	return new Set();
+}
+
+function nextScopeDepth(depth: ScopeDepth): ScopeDepth {
 	return depth === 'top' ? 'plugin' : 'deep';
 }
 
-/**
- * Wraps an object in a read-only, access-scoped Proxy.
- *
- *  - blocked names return `undefined`
- *  - writes, deletes, and `defineProperty` are silently ignored, so a script
- *    can never mutate the live Corsair client
- *  - object values are wrapped recursively so nested members (for example
- *    `corsair.github.api`) are read-only too
- *  - functions are returned as-is so the permitted `api.*` methods stay
- *    callable
- */
-function makeScopedProxy(target: object, depth: ProxyDepth): object {
-	const blocked = BLOCKED_NAMES[depth];
-	const childDepth = nextProxyDepth(depth);
-
-	const isBlocked = (prop: PropertyKey): boolean =>
-		typeof prop === 'symbol' || (typeof prop === 'string' && blocked.has(prop));
-
-	// Read a property with scoping applied, shared by the get and
-	// getOwnPropertyDescriptor traps so both return the same proxied value.
-	const readScoped = (t: object, prop: PropertyKey): unknown => {
-		if (isBlocked(prop)) return undefined;
-
-		// Wrap withTenant so a tenant client is scoped the same way.
-		if (prop === 'withTenant') {
-			const original = (t as ScopedCorsair)[prop];
-			if (typeof original === 'function') {
-				return (tenantId: string) =>
-					createScopedCorsairProxy(original.call(t as ScopedCorsair, tenantId));
-			}
-		}
-
-		const value = (t as ScopedCorsair)[prop];
-
-		// Recurse into object namespaces; keep functions callable.
-		if (
-			typeof value === 'object' &&
-			value !== null &&
-			typeof value !== 'function' &&
-			!Array.isArray(value)
-		) {
-			return makeScopedProxy(value as object, childDepth);
-		}
-
-		return value;
-	};
-
-	return new Proxy(target, {
-		get(t, prop) {
-			return readScoped(t, prop);
-		},
-		// Read-only: silently reject any mutation so the live client stays
-		// intact even when a script assigns to the scoped object it sees.
-		set() {
-			return true;
-		},
-		deleteProperty() {
-			return true;
-		},
-		defineProperty() {
-			return true;
-		},
-		ownKeys(t) {
-			return Reflect.ownKeys(t).filter((k) => !isBlocked(k));
-		},
-		getOwnPropertyDescriptor(t, prop) {
-			if (isBlocked(prop)) return undefined;
-			const descriptor = Reflect.getOwnPropertyDescriptor(t, prop);
-			if (!descriptor) return undefined;
-			// Return the scoped value so `descriptor.value` is not the raw,
-			// unproxied namespace; otherwise a script could read the original
-			// object and reach unguarded keys/db managers directly.
-			if ('value' in descriptor) {
-				return { ...descriptor, value: readScoped(t, prop) };
-			}
-			return descriptor;
-		},
-	});
+function wrapFunction(
+	fn: (...args: never[]) => unknown,
+	thisArg: object,
+): (...args: unknown[]) => unknown {
+	return (...args: unknown[]) => Reflect.apply(fn, thisArg, args);
 }
 
-/**
- * Creates a read-only, access-scoped proxy around the Corsair client. It hides
- * unguarded namespaces and every symbol-keyed property (so the internal config
- * behind `Symbol.for('corsair:internal')` is unreachable), and wraps
- * `withTenant` so the tenant client it returns is scoped the same way.
- */
-function createScopedCorsairProxy(corsair: unknown): unknown {
-	if (!corsair || typeof corsair !== 'object') return corsair;
-	return makeScopedProxy(corsair as object, 'top');
+function createScopedCorsairClient(
+	value: unknown,
+	depth: ScopeDepth = 'top',
+	seen = new WeakMap<object, unknown>(),
+): unknown {
+	if (
+		value === null ||
+		(typeof value !== 'object' && typeof value !== 'function')
+	) {
+		return value;
+	}
+
+	const source = value as object;
+	const cached = seen.get(source);
+	if (cached) return cached;
+
+	if (typeof value === 'function') {
+		const wrapped = wrapFunction(
+			value as (...args: never[]) => unknown,
+			source,
+		);
+		seen.set(source, wrapped);
+		return wrapped;
+	}
+
+	if (Array.isArray(value)) {
+		const copy: unknown[] = [];
+		seen.set(source, copy);
+		for (const item of value) {
+			copy.push(createScopedCorsairClient(item, nextScopeDepth(depth), seen));
+		}
+		return Object.freeze(copy);
+	}
+
+	const blocked = blockedNames(depth);
+	const childDepth = nextScopeDepth(depth);
+	const facade: Record<string, unknown> = {};
+	seen.set(source, facade);
+
+	for (const key of Object.keys(source)) {
+		if (blocked.has(key)) continue;
+
+		const child = (source as Record<string, unknown>)[key];
+
+		if (key === 'withTenant' && typeof child === 'function') {
+			facade[key] = (tenantId: string) =>
+				createScopedCorsairClient(
+					Reflect.apply(child as (id: string) => unknown, source, [tenantId]),
+					'top',
+				);
+			continue;
+		}
+
+		if (typeof child === 'function') {
+			facade[key] = wrapFunction(
+				child as (...args: never[]) => unknown,
+				facade,
+			);
+			continue;
+		}
+
+		facade[key] = createScopedCorsairClient(child, childDepth, seen);
+	}
+
+	return Object.freeze(facade);
 }
 
 export function buildCorsairToolDefs(
@@ -207,16 +185,13 @@ export function buildCorsairToolDefs(
 			handler: async ({ code }) => {
 				const readonly = runOptions?.readonly || false;
 				try {
-					const scopedCorsair = createScopedCorsairProxy(corsair);
+					const scopedCorsair = createScopedCorsairClient(corsair);
 					const fn = new Function(
 						'corsair',
-						`return (async () => { ${code} })()`,
+						`"use strict"; return (async () => { ${code} })()`,
 					);
 					const invoke = () =>
 						(fn as (c: unknown) => Promise<unknown>)(scopedCorsair);
-					// When readonly is required, run the whole script inside a readonly
-					// scope that takes precedence over the developer's permission config.
-					// Any write/destructive endpoint throws and aborts the script.
 					const result = readonly ? await runReadonly(invoke) : await invoke();
 					return formatRunScriptResult(result);
 				} catch (err) {

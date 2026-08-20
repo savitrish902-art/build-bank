@@ -30,6 +30,7 @@
             "pages": [
               "getting-started/introduction",
               "getting-started/quick-start",
+              "getting-started/nextjs",
               "getting-started/set-up-with-your-agent"
             ]
           },

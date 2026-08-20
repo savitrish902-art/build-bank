@@ -10,6 +10,8 @@ export const { GET, POST, OPTIONS } = toNextJsHandler(corsair, {
 });
 ```
 
+<Tip>App Router walkthrough with Postgres and Vercel: [Next.js](/getting-started/nextjs).</Tip>
+
 <Note>Pages Router? Export a catch-all API route at `pages/api/corsair/[...path].ts` and forward `req`/`res` through the same `toNextJsHandler`. The App Router is the supported default.</Note>
 
   </Tab>

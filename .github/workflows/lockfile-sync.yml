@@ -26,7 +26,7 @@ jobs:
         with:
           token: ${{ secrets.PR_BOT_PAT }}
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 10.20.0
 
